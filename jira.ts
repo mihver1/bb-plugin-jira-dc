@@ -84,6 +84,38 @@ export interface JiraIssueType {
   subtask: boolean;
 }
 
+/** How the create dialog should render a createmeta field. */
+export type CreateFieldKind =
+  | "text"
+  | "textarea"
+  | "number"
+  | "date"
+  | "datetime"
+  | "select"
+  | "multiselect"
+  | "labels"
+  | "user"
+  | "unsupported";
+
+export interface JiraCreateFieldOption {
+  id: string;
+  label: string;
+}
+
+/**
+ * A field from `/issue/createmeta` that the create form may need to collect.
+ * `builtIn` fields reuse the dialog's dedicated controls instead of a second widget.
+ */
+export interface JiraCreateField {
+  key: string;
+  name: string;
+  required: boolean;
+  kind: CreateFieldKind;
+  builtIn?: "summary" | "description" | "priority" | "assignee";
+  allowedValues: JiraCreateFieldOption[];
+  hasDefaultValue: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Wire schemas.
 // ---------------------------------------------------------------------------
@@ -477,6 +509,8 @@ export interface CreateIssueInput extends IssueFieldsInput {
   summary: string;
   assigneeAccountId?: string;
   parentKey?: string;
+  /** Extra createmeta fields (components, custom fields, …), already encoded for Jira. */
+  extraFields?: Record<string, unknown>;
 }
 
 export function toJiraFields(input: IssueFieldsInput): Record<string, unknown> {
@@ -489,6 +523,208 @@ export function toJiraFields(input: IssueFieldsInput): Record<string, unknown> {
   if (input.priority !== undefined) fields.priority = { name: input.priority };
   if (input.labels !== undefined) fields.labels = input.labels;
   return fields;
+}
+
+/** System fields the create dialog already owns, or that Jira fills itself. */
+const CREATE_META_SKIP = new Set([
+  "project",
+  "issuetype",
+  "reporter",
+  "attachment",
+  "comment",
+  "worklog",
+  "issuelinks",
+  "subtasks",
+  "timetracking",
+  "thumbnail",
+  "watches",
+  "votes",
+  "issuerestriction",
+]);
+
+const rawCreateFieldSchema = z
+  .object({
+    required: z.boolean().optional(),
+    name: z.string().optional(),
+    fieldId: z.string().optional(),
+    key: z.string().optional(),
+    hasDefaultValue: z.boolean().optional(),
+    operations: z.array(z.string()).optional(),
+    allowedValues: z
+      .array(
+        z
+          .object({
+            id: z.union([z.string(), z.number()]).optional(),
+            name: z.string().optional(),
+            value: z.string().optional(),
+          })
+          .loose(),
+      )
+      .optional(),
+    schema: z
+      .object({
+        type: z.string().optional(),
+        items: z.string().optional(),
+        system: z.string().optional(),
+        custom: z.string().optional(),
+      })
+      .loose()
+      .optional(),
+  })
+  .loose();
+
+function classifyCreateField(
+  key: string,
+  schema: { type?: string; items?: string; system?: string } | undefined,
+  hasAllowedValues: boolean,
+): { kind: CreateFieldKind; builtIn?: JiraCreateField["builtIn"] } {
+  if (key === "summary" || schema?.system === "summary") {
+    return { kind: "text", builtIn: "summary" };
+  }
+  if (key === "description" || schema?.system === "description") {
+    return { kind: "textarea", builtIn: "description" };
+  }
+  if (key === "priority" || schema?.system === "priority" || schema?.type === "priority") {
+    return { kind: "select", builtIn: "priority" };
+  }
+  if (key === "assignee" || schema?.system === "assignee") {
+    return { kind: "user", builtIn: "assignee" };
+  }
+  const type = schema?.type ?? "";
+  const items = schema?.items ?? "";
+  if (type === "string") return { kind: "text" };
+  if (type === "number") return { kind: "number" };
+  if (type === "date") return { kind: "date" };
+  if (type === "datetime") return { kind: "datetime" };
+  if (
+    type === "option" ||
+    type === "priority" ||
+    type === "securitylevel" ||
+    type === "component" ||
+    type === "version" ||
+    type === "issuetype" ||
+    type === "project" ||
+    type === "resolution" ||
+    type === "status"
+  ) {
+    return { kind: "select" };
+  }
+  if (type === "user" || type === "group") return { kind: type === "user" ? "user" : "unsupported" };
+  if (type === "array") {
+    if (items === "string") return { kind: "labels" };
+    if (items === "option" || items === "component" || items === "version" || items === "group") {
+      return { kind: "multiselect" };
+    }
+    if (items === "user") return { kind: "unsupported" };
+  }
+  if (hasAllowedValues) return { kind: "select" };
+  if (type === "any" || type.length === 0) return { kind: "text" };
+  return { kind: "unsupported" };
+}
+
+function normalizeCreateField(key: string, raw: z.infer<typeof rawCreateFieldSchema>): JiraCreateField | null {
+  if (CREATE_META_SKIP.has(key)) return null;
+  const operations = raw.operations ?? ["set"];
+  if (operations.length > 0 && !operations.includes("set")) return null;
+  const allowedValues = (raw.allowedValues ?? [])
+    .map((entry) => {
+      const id = entry.id !== undefined ? String(entry.id) : (entry.value ?? entry.name ?? "");
+      const label = entry.name ?? entry.value ?? id;
+      if (id.length === 0) return null;
+      return { id, label };
+    })
+    .filter((entry): entry is JiraCreateFieldOption => entry !== null);
+  const { kind, builtIn } = classifyCreateField(key, raw.schema, allowedValues.length > 0);
+  return {
+    key,
+    name: raw.name ?? key,
+    required: raw.required === true,
+    kind,
+    ...(builtIn === undefined ? {} : { builtIn }),
+    allowedValues,
+    hasDefaultValue: raw.hasDefaultValue === true,
+  };
+}
+
+/** Turn a createmeta payload (classic map or modern array) into plugin fields. */
+export function normalizeCreateFields(
+  fields: Record<string, unknown> | Array<Record<string, unknown>> | undefined,
+): JiraCreateField[] {
+  const out: JiraCreateField[] = [];
+  if (Array.isArray(fields)) {
+    for (const entry of fields) {
+      const parsed = rawCreateFieldSchema.safeParse(entry);
+      if (!parsed.success) continue;
+      const key = parsed.data.fieldId ?? parsed.data.key;
+      if (key === undefined || key.length === 0) continue;
+      const field = normalizeCreateField(key, parsed.data);
+      if (field !== null) out.push(field);
+    }
+  } else if (fields !== undefined && typeof fields === "object") {
+    for (const [key, value] of Object.entries(fields)) {
+      const parsed = rawCreateFieldSchema.safeParse(value);
+      if (!parsed.success) continue;
+      const field = normalizeCreateField(key, parsed.data);
+      if (field !== null) out.push(field);
+    }
+  }
+  return out.sort((left, right) => Number(right.required) - Number(left.required) || left.name.localeCompare(right.name));
+}
+
+/**
+ * Encode a form value into the shape Jira expects for create/update.
+ * `raw` is a single id/string, or an array of ids for multiselect/labels.
+ */
+export function encodeCreateFieldValue(
+  field: JiraCreateField,
+  raw: string | string[],
+): unknown {
+  const asString = Array.isArray(raw) ? (raw[0] ?? "") : raw;
+  const asList = Array.isArray(raw) ? raw : raw.length === 0 ? [] : [raw];
+  switch (field.kind) {
+    case "text":
+    case "textarea":
+    case "date":
+    case "datetime":
+      return asString;
+    case "number": {
+      const n = Number(asString);
+      if (!Number.isFinite(n)) throw new Error(`${field.name} must be a number`);
+      return n;
+    }
+    case "select": {
+      if (asString.length === 0) return undefined;
+      if (field.builtIn === "priority") {
+        const match = field.allowedValues.find((option) => option.id === asString);
+        return { name: match?.label ?? asString };
+      }
+      return { id: asString };
+    }
+    case "multiselect":
+      return asList.filter((id) => id.length > 0).map((id) => ({ id }));
+    case "labels":
+      return asList
+        .flatMap((value) => value.split(/[,\s]+/))
+        .map((label) => label.trim())
+        .filter((label) => label.length > 0);
+    case "user":
+      return asString.length === 0 ? null : { name: asString };
+    case "unsupported":
+      if (asString.trim().length === 0) return undefined;
+      try {
+        return JSON.parse(asString) as unknown;
+      } catch {
+        return asString;
+      }
+  }
+}
+
+/** True when the create form still needs a value for this field. */
+export function createFieldNeedsValue(field: JiraCreateField, raw: string | string[] | undefined): boolean {
+  if (!field.required || field.hasDefaultValue) return false;
+  if (raw === undefined) return true;
+  if (Array.isArray(raw)) return raw.filter((value) => value.trim().length > 0).length === 0;
+  return raw.trim().length === 0;
 }
 
 const ISSUE_FIELDS =
@@ -598,6 +834,7 @@ export class JiraClient {
       project: { key: input.projectKey },
       issuetype: /^\d+$/.test(input.issueType) ? { id: input.issueType } : { name: input.issueType },
       ...toJiraFields(input),
+      ...(input.extraFields ?? {}),
     };
     if (input.assigneeAccountId !== undefined) {
       fields.assignee = { name: input.assigneeAccountId };
@@ -608,6 +845,50 @@ export class JiraClient {
       .loose()
       .parse(await this.request("POST", "/rest/api/2/issue", { fields }));
     return { key: raw.key };
+  }
+
+  /**
+   * Required/optional fields for the create screen. Prefers the modern
+   * `/createmeta/{project}/issuetypes/{type}` endpoint (DC 8.4+), falls back
+   * to classic `?expand=projects.issuetypes.fields`.
+   */
+  async listCreateFields(projectKey: string, issueTypeId: string): Promise<JiraCreateField[]> {
+    const modernPath = `/rest/api/2/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes/${encodeURIComponent(issueTypeId)}`;
+    try {
+      const raw = z
+        .object({
+          fields: z.union([z.array(z.record(z.string(), z.unknown())), z.record(z.string(), z.unknown())]).optional(),
+          values: z.array(z.record(z.string(), z.unknown())).optional(),
+        })
+        .loose()
+        .parse(await this.request("GET", modernPath));
+      const fields = normalizeCreateFields(raw.fields ?? raw.values);
+      if (fields.length > 0) return fields;
+    } catch {
+      // Older DC builds only expose the classic createmeta query.
+    }
+    const params = new URLSearchParams({
+      projectKeys: projectKey,
+      issuetypeIds: issueTypeId,
+      expand: "projects.issuetypes.fields",
+    });
+    const classic = z
+      .object({
+        projects: z
+          .array(
+            z
+              .object({
+                issuetypes: z
+                  .array(z.object({ fields: z.record(z.string(), z.unknown()).optional() }).loose())
+                  .optional(),
+              })
+              .loose(),
+          )
+          .optional(),
+      })
+      .loose()
+      .parse(await this.request("GET", `/rest/api/2/issue/createmeta?${params}`));
+    return normalizeCreateFields(classic.projects?.[0]?.issuetypes?.[0]?.fields);
   }
 
   async updateIssue(key: string, input: IssueFieldsInput): Promise<void> {

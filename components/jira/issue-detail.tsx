@@ -3,7 +3,14 @@
 // assignee, priority, and labels from the field column. Everything here is
 // the user's own action, so only delete asks for confirmation.
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Markdown, UrlLink, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_ProviderModelPicker as ProviderModelPicker,
+  Markdown,
+  UrlLink,
+  useBbNavigate,
+  useSdk,
+  type ExperimentalProviderModelPickerValue,
+} from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { AgentTargets, JiraComment, JiraIssue, JiraIssueDetail, JiraUser } from "../../server";
 import {
@@ -842,6 +849,7 @@ function SendToAgentDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const rpc = useJiraRpc();
+  const sdk = useSdk();
   const navigate = useBbNavigate();
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -850,6 +858,7 @@ function SendToAgentDialog({
   const [linkProject, setLinkProject] = useState(true);
   const [worktree, setWorktree] = useState(false);
   const [hostId, setHostId] = useState("");
+  const [selection, setSelection] = useState<ExperimentalProviderModelPickerValue | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -875,13 +884,47 @@ function SendToAgentDialog({
   // one project means nothing for the next.
   const hosts = targets?.all.find((project) => project.bbProjectId === bbProjectId)?.hosts ?? [];
   const chosenHostOffline = hosts.some((host) => host.hostId === hostId && !host.connected);
+  const routingHostId =
+    (hosts.some((host) => host.hostId === hostId) ? hostId : "") ||
+    hosts.find((host) => host.isDefault)?.hostId ||
+    hosts[0]?.hostId ||
+    "";
+
+  // Seed agent/model from the project's remembered defaults when the project
+  // (or dialog) changes; the picker then owns further edits.
+  useEffect(() => {
+    if (!open || bbProjectId.length === 0) {
+      setSelection(null);
+      return;
+    }
+    let live = true;
+    setSelection(null);
+    sdk.projects.defaultExecutionOptions({ projectId: bbProjectId }).then(
+      (defaults) => {
+        if (!live || defaults === null) return;
+        setSelection({
+          providerId: defaults.providerId,
+          model: defaults.model,
+          reasoningLevel: defaults.reasoningLevel,
+          ...(defaults.serviceTier !== undefined ? { serviceTier: defaults.serviceTier } : {}),
+        });
+      },
+      () => {
+        if (live) setSelection(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [sdk, open, bbProjectId]);
+
   const chooseProject = (next: string) => {
     setBbProjectId(next);
     setHostId("");
   };
 
   const send = () => {
-    if (bbProjectId.length === 0 || busy) return;
+    if (bbProjectId.length === 0 || selection === null || busy) return;
     setBusy(true);
     rpc
       .call("sendToAgent", {
@@ -891,6 +934,10 @@ function SendToAgentDialog({
         linkProject: !chosenIsLinked && linkProject,
         worktree,
         hostId: hosts.some((host) => host.hostId === hostId) ? hostId : "",
+        providerId: selection.providerId,
+        model: selection.model,
+        reasoningLevel: selection.reasoningLevel,
+        ...(selection.serviceTier !== undefined ? { serviceTier: selection.serviceTier } : {}),
       })
       .then(({ threadId }) => {
         onOpenChange(false);
@@ -1001,6 +1048,24 @@ function SendToAgentDialog({
           </div>
         ) : null}
 
+        <div className="grid gap-1.5">
+          <span className="text-xs font-medium text-muted-foreground">Agent & model</span>
+          {bbProjectId.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Choose a BB project first.</p>
+          ) : selection === null ? (
+            <Skeleton className="h-9 w-56" />
+          ) : (
+            <ProviderModelPicker
+              value={selection}
+              onChange={setSelection}
+              disabled={busy}
+              {...(routingHostId.length > 0
+                ? { routing: { kind: "host" as const, hostId: routingHostId } }
+                : {})}
+            />
+          )}
+        </div>
+
         <label className="flex items-start gap-2 text-sm">
           <Checkbox
             className="mt-0.5"
@@ -1029,7 +1094,10 @@ function SendToAgentDialog({
           <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button disabled={busy || bbProjectId.length === 0 || chosenHostOffline} onClick={send}>
+          <Button
+            disabled={busy || bbProjectId.length === 0 || selection === null || chosenHostOffline}
+            onClick={send}
+          >
             {busy ? "Starting…" : "Start chat"}
           </Button>
         </DialogFooter>

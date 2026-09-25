@@ -5,7 +5,9 @@ import {
   PERMISSION_ASK,
   buildViewJql,
   describeJiraError,
+  encodeCreateFieldValue,
   isIssueKey,
+  normalizeCreateFields,
   normalizeIssue,
   normalizeSiteUrl,
   requiresApproval,
@@ -100,6 +102,149 @@ describe("describeJiraError", () => {
     expect(
       describeJiraError(400, JSON.stringify({ errorMessages: [], errors: { summary: "required" } })),
     ).toBe("Jira responded 400: summary: required");
+  });
+});
+
+describe("normalizeCreateFields", () => {
+  it("keeps required custom fields and marks built-ins", () => {
+    const fields = normalizeCreateFields({
+      summary: { required: true, name: "Summary", schema: { type: "string", system: "summary" } },
+      project: { required: true, name: "Project", schema: { type: "project", system: "project" } },
+      components: {
+        required: true,
+        name: "Component/s",
+        schema: { type: "array", items: "component", system: "components" },
+        allowedValues: [{ id: "1", name: "API" }],
+      },
+      customfield_10040: {
+        required: true,
+        name: "Team",
+        schema: { type: "option", custom: "com.atlassian.jira.plugin.system.customfieldtypes:select" },
+        allowedValues: [{ id: "10", value: "Platform" }],
+      },
+      labels: {
+        required: false,
+        name: "Labels",
+        schema: { type: "array", items: "string", system: "labels" },
+      },
+    });
+    expect(fields.map((field) => field.key)).toEqual([
+      "components",
+      "summary",
+      "customfield_10040",
+      "labels",
+    ]);
+    expect(fields.find((field) => field.key === "summary")?.builtIn).toBe("summary");
+    expect(fields.find((field) => field.key === "components")).toMatchObject({
+      kind: "multiselect",
+      required: true,
+      allowedValues: [{ id: "1", label: "API" }],
+    });
+    expect(fields.find((field) => field.key === "customfield_10040")).toMatchObject({
+      kind: "select",
+      allowedValues: [{ id: "10", label: "Platform" }],
+    });
+  });
+
+  it("accepts the modern createmeta array shape", () => {
+    const fields = normalizeCreateFields([
+      {
+        fieldId: "priority",
+        name: "Priority",
+        required: true,
+        schema: { type: "priority", system: "priority" },
+        allowedValues: [{ id: "3", name: "Medium" }],
+      },
+    ]);
+    expect(fields).toEqual([
+      expect.objectContaining({ key: "priority", builtIn: "priority", kind: "select", required: true }),
+    ]);
+  });
+});
+
+describe("encodeCreateFieldValue", () => {
+  it("encodes select, multiselect, and labels for Jira", () => {
+    expect(
+      encodeCreateFieldValue(
+        {
+          key: "customfield_1",
+          name: "Team",
+          required: true,
+          kind: "select",
+          allowedValues: [{ id: "10", label: "Platform" }],
+          hasDefaultValue: false,
+        },
+        "10",
+      ),
+    ).toEqual({ id: "10" });
+    expect(
+      encodeCreateFieldValue(
+        {
+          key: "components",
+          name: "Component/s",
+          required: true,
+          kind: "multiselect",
+          allowedValues: [],
+          hasDefaultValue: false,
+        },
+        ["1", "2"],
+      ),
+    ).toEqual([{ id: "1" }, { id: "2" }]);
+    expect(
+      encodeCreateFieldValue(
+        {
+          key: "labels",
+          name: "Labels",
+          required: false,
+          kind: "labels",
+          allowedValues: [],
+          hasDefaultValue: false,
+        },
+        "a, b",
+      ),
+    ).toEqual(["a", "b"]);
+  });
+});
+
+describe("JiraClient listCreateFields", () => {
+  it("falls back to classic createmeta when the modern path is missing", async () => {
+    const urls: string[] = [];
+    const client = new JiraClient(
+      { siteUrl: "https://jira.company.com", pat: "pat" },
+      async (url) => {
+        urls.push(String(url));
+        if (String(url).includes("/issuetypes/")) {
+          return new Response("gone", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            projects: [
+              {
+                issuetypes: [
+                  {
+                    fields: {
+                      customfield_9: {
+                        required: true,
+                        name: "Severity",
+                        schema: { type: "option" },
+                        allowedValues: [{ id: "1", value: "Sev1" }],
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    );
+    const fields = await client.listCreateFields("WEB", "10001");
+    expect(urls[0]).toContain("/createmeta/WEB/issuetypes/10001");
+    expect(urls[1]).toContain("expand=projects.issuetypes.fields");
+    expect(fields).toEqual([
+      expect.objectContaining({ key: "customfield_9", name: "Severity", kind: "select", required: true }),
+    ]);
   });
 });
 

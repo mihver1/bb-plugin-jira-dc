@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type {
+  JiraCreateField,
   JiraIssueDetail,
   JiraIssueSummary,
   JiraIssueType,
@@ -194,6 +195,34 @@ export function useCreateOptions(projectKey: string): {
       live = false;
     };
   }, [rpc, projectKey]);
+  return state;
+}
+
+/** Createmeta fields for the selected project + issue type (required ones drive the form). */
+export function useCreateFields(
+  projectKey: string,
+  issueTypeId: string,
+): { fields: JiraCreateField[]; loading: boolean } {
+  const rpc = useJiraRpc();
+  const [state, setState] = useState<{ fields: JiraCreateField[]; loading: boolean }>({
+    fields: [],
+    loading: false,
+  });
+  useEffect(() => {
+    if (projectKey.length === 0 || issueTypeId.length === 0) {
+      setState({ fields: [], loading: false });
+      return;
+    }
+    let live = true;
+    setState((previous) => ({ ...previous, loading: true }));
+    rpc.call("createFields", { projectKey, issueTypeId }).then(
+      ({ fields }) => live && setState({ fields, loading: false }),
+      () => live && setState({ fields: [], loading: false }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [rpc, projectKey, issueTypeId]);
   return state;
 }
 

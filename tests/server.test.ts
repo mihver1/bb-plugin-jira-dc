@@ -359,7 +359,7 @@ describe("send to agent", () => {
 
   async function loadWithProjects() {
     const host = createFakePluginHost({
-      pluginId: "jira",
+      pluginId: "jira-dc",
       settings: CONFIGURED,
       sdk: {
         hosts: {
@@ -420,6 +420,39 @@ describe("send to agent", () => {
     expect(await harness.callRpc("projectLink", { bbProjectId: "proj-api" })).toEqual({ jiraProjectKeys: [] });
   });
 
+  it("forwards the chosen agent and model with explicit provenance", async () => {
+    const harness = await loadWithProjects();
+    await harness.callRpc("sendToAgent", {
+      key: "WEB-1",
+      bbProjectId: "proj-api",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+      serviceTier: "default",
+    });
+    const [spawn] = harness.sdk.callsTo("threads.spawn")[0] as [
+      {
+        providerId: string;
+        model: string;
+        reasoningLevel: string;
+        serviceTier: string;
+        executionInputSources: Record<string, string>;
+      },
+    ];
+    expect(spawn).toMatchObject({
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+      serviceTier: "default",
+      executionInputSources: {
+        providerId: "explicit",
+        model: "explicit",
+        reasoningLevel: "explicit",
+        serviceTier: "explicit",
+      },
+    });
+  });
+
   it("links the Jira project when asked, keeping existing links", async () => {
     const harness = await loadWithProjects();
     await harness.callRpc("setProjectLink", { bbProjectId: "proj-api", jiraProjectKeys: ["OPS"] });
@@ -438,10 +471,21 @@ describe("send to agent", () => {
     const harness = await loadWithProjects();
     await harness.callRpc("sendToAgent", { key: "WEB-1", bbProjectId: "proj-web", worktree: true });
     const [spawn] = harness.sdk.callsTo("threads.spawn")[0] as [{ environment: unknown }];
+    // Default machine (empty hostId) must still resolve to a concrete host —
+    // BB requires hostId on type:"host" environments.
     expect(spawn.environment).toEqual({
       type: "host",
+      hostId: "host-laptop",
       workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
     });
+  });
+
+  it("refuses a worktree when the project has no checkout host", async () => {
+    const harness = await loadWithProjects();
+    await expect(
+      harness.callRpc("sendToAgent", { key: "WEB-1", bbProjectId: "proj-misc", worktree: true }),
+    ).rejects.toThrow("No enrolled machine is available");
+    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
   });
 
   it("runs on the chosen machine, in its checkout or in a worktree", async () => {

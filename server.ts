@@ -31,6 +31,7 @@ import {
   WRITE_ACTIONS,
   buildViewJql,
   describeUser,
+  encodeCreateFieldValue,
   isIssueKey,
   isProjectKey,
   needsConfiguration,
@@ -58,6 +59,7 @@ const CONFIG_HINT =
 
 export type {
   JiraComment,
+  JiraCreateField,
   JiraIssue,
   JiraIssueSummary,
   JiraIssueType,
@@ -185,6 +187,10 @@ export const jiraRpcContract = defineRpcContract({
       priorities: string[];
     }>(),
   },
+  createFields: {
+    input: z.object({ projectKey: projectKeyInput, issueTypeId: z.string().min(1) }).strict(),
+    output: anyOutput<{ fields: import("./jira.js").JiraCreateField[] }>(),
+  },
   listProjectLinks: {
     input: z.null(),
     output: anyOutput<ProjectLinkRow[]>(),
@@ -223,6 +229,8 @@ export const jiraRpcContract = defineRpcContract({
         description: z.string().max(32_000).default(""),
         priority: z.string().default(""),
         assigneeAccountId: z.string().default(""),
+        /** Raw createmeta values (string or list of ids/labels); encoded server-side. */
+        fields: z.record(z.string(), z.union([z.string(), z.array(z.string())])).default({}),
       })
       .strict(),
     output: z.object({ key: z.string() }),
@@ -281,6 +289,14 @@ export const jiraRpcContract = defineRpcContract({
         worktree: z.boolean().default(false),
         /** The machine to run on; empty means the project's default checkout. */
         hostId: z.string().default(""),
+        /** Agent provider (e.g. codex, claude-code). Empty keeps project default. */
+        providerId: z.string().default(""),
+        /** Model id for that provider. Empty keeps project default. */
+        model: z.string().default(""),
+        reasoningLevel: z
+          .enum(["none", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"])
+          .optional(),
+        serviceTier: z.enum(["default", "fast"]).optional(),
       })
       .strict(),
     output: z.object({ threadId: z.string() }),
@@ -298,6 +314,10 @@ type ThreadEnvironment = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0]["
  * checkout, and whether to work in it or in a fresh worktree branched from its
  * default base. Neither choice picked leaves the project's own default
  * environment to bb, exactly as before.
+ *
+ * A worktree always needs an explicit host — BB rejects `{ type: "host" }`
+ * without `hostId` unless the workspace is personal. When the UI left the
+ * machine as "Default", resolve it to the project's default checkout host.
  */
 export function threadEnvironment(
   project: AgentProject,
@@ -307,13 +327,20 @@ export function threadEnvironment(
   const workspace = worktree
     ? ({ type: "managed-worktree", baseBranch: { kind: "default" } } as const)
     : ({ type: "unmanaged", path: null } as const);
-  if (hostId.length === 0) {
-    return worktree ? { type: "host", workspace } : { type: "project-default" };
+
+  let resolvedHostId = hostId.trim();
+  if (resolvedHostId.length === 0) {
+    if (!worktree) return { type: "project-default" };
+    resolvedHostId =
+      project.hosts.find((host) => host.isDefault)?.hostId ?? project.hosts[0]?.hostId ?? "";
+    if (resolvedHostId.length === 0) {
+      throw new Error("No enrolled machine is available for that project.");
+    }
   }
-  if (!project.hosts.some((host) => host.hostId === hostId)) {
+  if (!project.hosts.some((host) => host.hostId === resolvedHostId)) {
     throw new Error(`${project.name} is not checked out on that machine.`);
   }
-  return { type: "host", hostId, workspace };
+  return { type: "host", hostId: resolvedHostId, workspace };
 }
 
 export function formatIssueRow(issue: JiraIssueSummary): string {
@@ -677,6 +704,10 @@ export default async function plugin(bb: BbPluginApi) {
     linkProject: boolean;
     worktree: boolean;
     hostId: string;
+    providerId?: string;
+    model?: string;
+    reasoningLevel?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "ultracode";
+    serviceTier?: "default" | "fast";
   }): Promise<string> {
     const { key, note } = args;
     const projectId = args.bbProjectId;
@@ -702,12 +733,32 @@ export default async function plugin(bb: BbPluginApi) {
     ]
       .filter((line) => line !== "")
       .join("\n");
+    const providerId = args.providerId?.trim() ?? "";
+    const model = args.model?.trim() ?? "";
     const thread = (await bb.sdk.threads.spawn({
       projectId,
       environment,
       title: `${issue.key}: ${issue.summary}`.slice(0, 120),
       prompt,
       pluginMetadata: { issueKey: issue.key, jiraBaseUrl: jira.siteUrl },
+      ...(providerId.length > 0 && model.length > 0
+        ? {
+            providerId,
+            model,
+            ...(args.reasoningLevel !== undefined ? { reasoningLevel: args.reasoningLevel } : {}),
+            ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
+            // Without explicit provenance BB drops provider/model and re-derives
+            // them from the project's remembered defaults.
+            executionInputSources: {
+              providerId: "explicit" as const,
+              model: "explicit" as const,
+              ...(args.reasoningLevel !== undefined
+                ? { reasoningLevel: "explicit" as const }
+                : {}),
+              ...(args.serviceTier !== undefined ? { serviceTier: "explicit" as const } : {}),
+            },
+          }
+        : {}),
     })) as unknown as { id: string };
     const links = (await bb.storage.kv.get<ThreadLink[]>(`threads:${key}`)) ?? [];
     await bb.storage.kv.set(`threads:${key}`, [
@@ -780,6 +831,11 @@ export default async function plugin(bb: BbPluginApi) {
       return { issueTypes, priorities };
     },
 
+    async createFields({ projectKey, issueTypeId }) {
+      const fields = await (await client()).listCreateFields(projectKey, issueTypeId);
+      return { fields };
+    },
+
     async listProjectLinks() {
       const projects = (await bb.sdk.projects.list()) as unknown as Array<{ id: string; name: string }>;
       const rows = projects.map((project) => ({
@@ -814,7 +870,20 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async createIssue(input) {
-      const created = await (await client()).createIssue({
+      const jira = await client();
+      const meta =
+        Object.keys(input.fields).length > 0
+          ? await jira.listCreateFields(input.projectKey, input.issueType).catch(() => [])
+          : [];
+      const byKey = new Map(meta.map((field) => [field.key, field]));
+      const extraFields: Record<string, unknown> = {};
+      for (const [key, raw] of Object.entries(input.fields)) {
+        const field = byKey.get(key);
+        if (field === undefined || field.builtIn !== undefined) continue;
+        const value = encodeCreateFieldValue(field, raw);
+        if (value !== undefined) extraFields[key] = value;
+      }
+      const created = await jira.createIssue({
         projectKey: input.projectKey,
         issueType: input.issueType,
         summary: input.summary,
@@ -823,6 +892,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(input.assigneeAccountId.length > 0
           ? { assigneeAccountId: input.assigneeAccountId }
           : {}),
+        ...(Object.keys(extraFields).length > 0 ? { extraFields } : {}),
       });
       published(created.key);
       return created;
